@@ -312,6 +312,11 @@ func (s *Scheduler) queryGameServers() {
 				addr := fmt.Sprintf("%s:%d", host, qPort)
 				if qInfo, err := QueryServerInfo(addr); err == nil {
 					s.serverService.UpdateQueryInfo(serverID, int(qInfo.Players), qInfo.Map, qInfo.Mission)
+				} else {
+					// Keep the failure on the instance: the startup restore
+					// reports it when a server never answers. Logging here would
+					// repeat the same timeout every 10 seconds.
+					s.serverService.UpdateQueryFailure(serverID, err)
 				}
 			}(id, queryPort)
 		}

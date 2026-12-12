@@ -50,6 +50,7 @@ type ConfigManager interface {
 type ServerManager interface {
 	GetInstanceInfo(id int64) *ServerInstanceInfo
 	UpdateQueryInfo(id int64, players int, mapName, mission string)
+	UpdateQueryFailure(id int64, err error)
 	StartServer(ctx context.Context, srv any) error
 	StopServer(ctx context.Context, id int64) error
 	AddHeadlessClient(ctx context.Context, srv *Arma3Server) error
@@ -321,6 +322,14 @@ func (s *Service) GetInstanceInfo(id int64) *ServerInstanceInfo {
 func (s *Service) UpdateQueryInfo(id int64, players int, mapName, mission string) {
 	if s.processManager != nil {
 		s.processManager.UpdateQueryInfo(id, players, mapName, mission)
+	}
+}
+
+// UpdateQueryFailure records the last A2S error so the startup restore can
+// report why a server did not answer, instead of a generic timeout.
+func (s *Service) UpdateQueryFailure(id int64, err error) {
+	if s.processManager != nil {
+		s.processManager.UpdateQueryFailure(id, err)
 	}
 }
 

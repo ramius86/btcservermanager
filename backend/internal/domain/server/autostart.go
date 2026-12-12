@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -14,10 +15,22 @@ const (
 	autostartBackoff  = 30 * time.Second
 	autostartStagger  = 2 * time.Second
 
+	// A server that keeps producing output is still booting, even past the
+	// soft timeout: killing it would throw away minutes of mod loading and
+	// restart from zero. After the soft timeout the restore gives up only
+	// when the output has been silent for this long.
+	autostartStall = 5 * time.Minute
+
+	// Soft timeout: how long a server gets to answer A2S before the restore
+	// starts watching for a stall. Hard timeout: the absolute cap, even while
+	// the server is still logging.
+	autostartServerTimeout     = 10 * time.Minute
+	autostartServerHardTimeout = 45 * time.Minute
+
 	// Reforger downloads its mods while starting, so it needs a much larger
 	// window before the attempt counts as failed.
-	autostartServerTimeout   = 10 * time.Minute
-	autostartReforgerTimeout = 60 * time.Minute
+	autostartReforgerTimeout     = 60 * time.Minute
+	autostartReforgerHardTimeout = 90 * time.Minute
 )
 
 // ServerRestoreFailureListener is called once, after the last attempt, when a
@@ -26,22 +39,26 @@ type ServerRestoreFailureListener func(serverID int64, serverName string, server
 
 // autostartConfig keeps the timings injectable so tests do not sleep.
 type autostartConfig struct {
-	attempts int
-	poll     time.Duration
-	backoff  time.Duration
-	stagger  time.Duration
-	timeout  func(Type) time.Duration
-	sleep    func(context.Context, time.Duration) bool
+	attempts    int
+	poll        time.Duration
+	backoff     time.Duration
+	stagger     time.Duration
+	stall       time.Duration
+	timeout     func(Type) time.Duration
+	hardTimeout func(Type) time.Duration
+	sleep       func(context.Context, time.Duration) bool
 }
 
 func defaultAutostartConfig() autostartConfig {
 	return autostartConfig{
-		attempts: autostartAttempts,
-		poll:     autostartPoll,
-		backoff:  autostartBackoff,
-		stagger:  autostartStagger,
-		timeout:  autostartTimeout,
-		sleep:    sleepContext,
+		attempts:    autostartAttempts,
+		poll:        autostartPoll,
+		backoff:     autostartBackoff,
+		stagger:     autostartStagger,
+		stall:       autostartStall,
+		timeout:     autostartTimeout,
+		hardTimeout: autostartHardTimeout,
+		sleep:       sleepContext,
 	}
 }
 
@@ -51,6 +68,14 @@ func autostartTimeout(t Type) time.Duration {
 	}
 
 	return autostartServerTimeout
+}
+
+func autostartHardTimeout(t Type) time.Duration {
+	if t == TypeReforger {
+		return autostartReforgerHardTimeout
+	}
+
+	return autostartServerHardTimeout
 }
 
 // sleepContext waits for d, returning false when the context ended first.
@@ -128,6 +153,15 @@ func (s *Service) restoreServer(ctx context.Context, id int64, cfg autostartConf
 
 	name, serverType := autostartServerInfo(srv)
 	timeout := cfg.timeout(serverType)
+	hardTimeout := cfg.hardTimeout(serverType)
+	gamePort, queryPort := autostartPorts(srv)
+
+	// Arma 3 derives its query port from the game port and ignores
+	// steamQueryPort since 1.22. A mismatched value means the A2S query can
+	// never answer, and the restore would look like a slow start forever.
+	if serverType == TypeArma3 && gamePort > 0 && queryPort != gamePort+1 {
+		log.Printf("[Autostart] Warning: Arma 3 server %d uses A2S port %d, but Arma 3 answers only on game port+1 (%d)", id, queryPort, gamePort+1)
+	}
 
 	var lastErr error
 
@@ -152,13 +186,13 @@ func (s *Service) restoreServer(ctx context.Context, id int64, cfg autostartConf
 
 		if err := s.StartServer(ctx, id); err != nil {
 			lastErr = err
-		} else if s.waitUntilReady(ctx, id, timeout, cfg) {
+		} else if s.waitUntilReady(ctx, id, timeout, hardTimeout, cfg) {
 			log.Printf("[Autostart] Server %d (%s) is up", id, name)
 			return true
-		} else if s.processManager.GetInstanceInfo(id) == nil {
+		} else if info := s.processManager.GetInstanceInfo(id); info == nil {
 			lastErr = errors.New("server exited during startup")
 		} else {
-			lastErr = errors.New("server did not answer its query before the timeout")
+			lastErr = queryTimeoutError(queryPort, info)
 
 			// The process is alive but stuck: stop it so the next attempt can
 			// claim its ports. Use the manager directly, so the desired state
@@ -197,10 +231,21 @@ func (s *Service) restoreServer(ctx context.Context, id int64, cfg autostartConf
 	return false
 }
 
-// waitUntilReady polls the instance until the game answers its query with a
-// map. The scheduler refreshes the query data every 10 seconds.
-func (s *Service) waitUntilReady(ctx context.Context, id int64, timeout time.Duration, cfg autostartConfig) bool {
-	deadline := time.Now().Add(timeout)
+// waitUntilReady polls the instance until the game answers its A2S query. The
+// scheduler refreshes the query data every 10 seconds.
+//
+// A non-empty map is accepted too, but it is not required: Arma 3 answers with
+// an empty map while it waits for an admin to start a mission, and that is a
+// correct running state. Requiring the map made the restore kill a healthy
+// server three times and then report it as not answering.
+//
+// A server that is still writing logs is still booting. Once the soft timeout
+// has passed it is kept alive until the output stops for cfg.stall, so a large
+// mod set is not thrown away and reloaded from zero. hardTimeout is the cap.
+func (s *Service) waitUntilReady(ctx context.Context, id int64, timeout, hardTimeout time.Duration, cfg autostartConfig) bool {
+	started := time.Now()
+	deadline := started.Add(timeout)
+	hardDeadline := started.Add(hardTimeout)
 
 	for {
 		info := s.processManager.GetInstanceInfo(id)
@@ -208,17 +253,46 @@ func (s *Service) waitUntilReady(ctx context.Context, id int64, timeout time.Dur
 			return false
 		}
 
-		if info.Map != "" {
+		if info.QueryAnswered || info.Map != "" {
 			return true
 		}
 
-		if !time.Now().Before(deadline) {
+		now := time.Now()
+		if !now.Before(hardDeadline) {
+			return false
+		}
+
+		if !now.Before(deadline) && info.LastLogAt != nil && now.Sub(*info.LastLogAt) > cfg.stall {
 			return false
 		}
 
 		if !cfg.sleep(ctx, cfg.poll) {
 			return false
 		}
+	}
+}
+
+// queryTimeoutError tells the operator why the restore gave up: the A2S port
+// and the last transport/parse error, not just "did not answer".
+func queryTimeoutError(queryPort int, info *ServerInstanceInfo) error {
+	if info != nil && info.LastQueryError != "" {
+		return fmt.Errorf("no A2S reply on port %d before the timeout (last error: %s)", queryPort, info.LastQueryError)
+	}
+
+	return fmt.Errorf("no A2S reply on port %d before the timeout", queryPort)
+}
+
+// autostartPorts returns the game and A2S query ports of a server.
+func autostartPorts(srv any) (gamePort, queryPort int) {
+	switch v := srv.(type) {
+	case *Arma3Server:
+		return v.Port, v.QueryPort
+	case *DayZServer:
+		return v.Port, v.QueryPort
+	case *ReforgerServer:
+		return v.Port, v.QueryPort
+	default:
+		return 0, 0
 	}
 }
 

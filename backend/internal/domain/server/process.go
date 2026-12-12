@@ -60,6 +60,11 @@ type Process struct {
 	// log channel was full. They are reported to the log stream instead of
 	// disappearing.
 	droppedLogLines atomic.Int64
+
+	// lastLogAt is the UnixNano of the last line received from the process.
+	// The startup restore reads it to tell a slow boot from a stuck server
+	// without taking the process lock for every log line.
+	lastLogAt atomic.Int64
 }
 
 func (p *Process) IsAlive() bool {
@@ -208,6 +213,12 @@ func (m *ProcessManager) UpdateQueryInfo(id int64, players int, mapName, mission
 			return
 		}
 
+		// The reply itself is the liveness signal, whether or not it carries a
+		// map: Arma 3 reports an empty map while it waits for an admin to start
+		// a mission, and that is a correct running state.
+		p.info.QueryAnswered = true
+		p.info.LastQueryError = ""
+
 		changed := p.info.Players != players || p.info.Map != mapName || p.info.Mission != mission
 
 		if changed {
@@ -220,6 +231,34 @@ func (m *ProcessManager) UpdateQueryInfo(id int64, players int, mapName, mission
 			p.mu.Unlock()
 		}
 	}
+}
+
+// UpdateQueryFailure keeps the last A2S error for the server. It does not clear
+// QueryAnswered: a server that answered once is up even if a later poll timed
+// out, and the startup restore only needs to know whether it ever came up.
+func (m *ProcessManager) UpdateQueryFailure(id int64, queryErr error) {
+	if queryErr == nil {
+		return
+	}
+
+	val, ok := m.processes.Load(id)
+	if !ok {
+		return
+	}
+
+	p, okProc := val.(*Process)
+	if !okProc {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.exited || p.stopping {
+		return
+	}
+
+	p.info.LastQueryError = queryErr.Error()
 }
 
 func (m *ProcessManager) StartServer(ctx context.Context, s any) error {
@@ -295,6 +334,7 @@ func (m *ProcessManager) StartServer(ctx context.Context, s any) error {
 		queryPort:           queryPort,
 		fastDownloadEnabled: fastDLStarted,
 	}
+	p.lastLogAt.Store(now.UnixNano())
 
 	// Capture logs for broadcasting and writing to file
 	stdout, err := cmd.StdoutPipe()
@@ -1041,12 +1081,26 @@ func (m *ProcessManager) GetInstanceInfo(id int64) *ServerInstanceInfo {
 			proc.mu.RUnlock()
 
 			infoCopy.Alive = true
+			infoCopy.LastLogAt = proc.lastLogTime()
 
 			return &infoCopy
 		}
 	}
 
 	return nil
+}
+
+// lastLogTime returns the last output timestamp without taking the process
+// lock: log lines arrive far more often than status reads.
+func (p *Process) lastLogTime() *time.Time {
+	nanos := p.lastLogAt.Load()
+	if nanos == 0 {
+		return nil
+	}
+
+	at := time.Unix(0, nanos)
+
+	return &at
 }
 
 func (m *ProcessManager) GetAllRunningInstances() map[int64]*ServerInstanceInfo {
@@ -1058,6 +1112,7 @@ func (m *ProcessManager) GetAllRunningInstances() map[int64]*ServerInstanceInfo 
 			proc.mu.RLock()
 			infoCopy := *proc.info
 			proc.mu.RUnlock()
+			infoCopy.LastLogAt = proc.lastLogTime()
 			instances[id] = &infoCopy
 		}
 		return true
@@ -1075,6 +1130,11 @@ func (m *ProcessManager) handleServerLogs(p *Process, logChan <-chan *bytes.Buff
 	}
 
 	for buf := range logChan {
+		// Any output is progress: the startup restore uses this timestamp to
+		// keep a slow-booting server alive instead of killing it at the soft
+		// timeout.
+		p.lastLogAt.Store(time.Now().UnixNano())
+
 		m.broadcasterMu.RLock()
 		b := m.broadcaster
 		m.broadcasterMu.RUnlock()

@@ -97,6 +97,51 @@ func TestParseA2SInfo(t *testing.T) {
 	assert.Equal(t, "Op. Danger Zone", got.Mission)
 }
 
+// Arma 3 uses every extra-data field: game port (0x80), SteamID (0x10),
+// keywords (0x20) and game id (0x01). Reading the flags in the wrong order
+// shifted the keyword string by the SteamID bytes.
+func TestParseA2SInfo_Arma3ExtraData(t *testing.T) {
+	t.Parallel()
+
+	data := []byte{
+		0xFF, 0xFF, 0xFF, 0xFF, // Header
+		0x49, // ID ('I')
+		17,   // Protocol
+	}
+	data = append(data, []byte("BTC Arma 3")...)
+	data = append(data, 0)
+	data = append(data, 0) // Map: empty while the server waits for a mission
+	data = append(data, []byte("Arma3")...)
+	data = append(data, 0)
+	data = append(data, []byte("Waiting")...)
+	data = append(data, 0)
+	data = append(data, 0x00, 0x00) // ID
+	data = append(data, 0, 255, 0)  // Players, Max, Bots
+	data = append(data, 'd', 'l', 0, 0)
+	data = append(data, []byte("2.22.154089")...)
+	data = append(data, 0)
+	data = append(data, 0xB1) // Port | SteamID | Keywords | GameID
+
+	data = append(data, 0xFE, 0x08) // Port 2302, little endian
+
+	// SteamID (8 bytes); the old parser read this as the start of the tags.
+	data = append(data, 0x01, 0x60, 0xF7, 0x21, 0x63, 0xCE, 0x40, 0x01)
+
+	tags := "bf,r222,n0,s1,i3,mf,lf,vt,dt,g65545,h92eb5f31,f0,c-2147483648--2147483648,pw,e15,j0,k0,"
+	data = append(data, []byte(tags)...)
+	data = append(data, 0)
+
+	data = append(data, 0xD2, 0xA3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00) // GameID 107410
+
+	got, err := parseA2SInfo(data)
+	assert.NoError(t, err)
+	assert.NotNil(t, got)
+	assert.Equal(t, "BTC Arma 3", got.Name)
+	assert.Equal(t, "", got.Map)
+	assert.Equal(t, "Waiting", got.Mission) // Game fallback, no missionName tag
+	assert.Equal(t, tags, got.Tags)
+}
+
 func TestParseA2SInfo_InvalidHeader(t *testing.T) {
 	t.Parallel()
 	data := []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x48} // 'H' instead of 'I'

@@ -361,6 +361,19 @@ type ServerInstanceInfo struct {
 	Players              int              `json:"players"`
 	Map                  string           `json:"map"`
 	Mission              string           `json:"mission"`
+
+	// QueryAnswered records that the game answered an A2S query at least once.
+	// It is the real "the server is up" signal: the map alone is not enough,
+	// because Arma 3 answers with an empty map while it waits for an admin to
+	// start a mission, and that is a correct running state.
+	QueryAnswered bool `json:"queryAnswered"`
+	// LastQueryError is the last A2S failure for this process, cleared by the
+	// next successful answer. It makes a timeout distinguishable from a wrong
+	// port or a malformed reply.
+	LastQueryError string `json:"lastQueryError,omitempty"`
+	// LastLogAt is the time of the last line received from the process. The
+	// startup restore uses it to avoid killing a server that is still booting.
+	LastLogAt *time.Time `json:"lastLogAt,omitempty"`
 }
 
 type ReforgerStatDto struct {

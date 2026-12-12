@@ -187,6 +187,35 @@ func TestProcessManager_UpdateQueryInfo(t *testing.T) {
 	assert.Equal(t, "Coop2", p.info.Mission)
 }
 
+// TestProcessManager_QueryAnsweredWithoutMap covers the Arma 3 "Waiting"
+// state: the server answers A2S with an empty map and that must count as up.
+func TestProcessManager_QueryAnsweredWithoutMap(t *testing.T) {
+	tempDir := t.TempDir()
+	paths := &dummyPathProvider{tempDir: tempDir}
+	launcher := NewLauncher(paths, []string{})
+	pm := NewProcessManager(paths, launcher, false)
+	pm.SetBroadcaster(&testBroadcaster{})
+
+	p := &Process{
+		serverID: 1,
+		info:     &ServerInstanceInfo{},
+	}
+	pm.processes.Store(int64(1), p)
+
+	pm.UpdateQueryInfo(1, 0, "", "Waiting")
+
+	assert.True(t, p.info.QueryAnswered)
+	assert.Empty(t, p.info.LastQueryError)
+	assert.Equal(t, "Waiting", p.info.Mission)
+
+	pm.UpdateQueryFailure(1, fmt.Errorf("read udp 127.0.0.1:1: i/o timeout"))
+	assert.Contains(t, p.info.LastQueryError, "i/o timeout")
+	assert.True(t, p.info.QueryAnswered)
+
+	pm.UpdateQueryInfo(1, 0, "", "Waiting")
+	assert.Empty(t, p.info.LastQueryError)
+}
+
 // TestProcessManager_GetActiveLogFilesConcurrentUpdate reads the active log
 // files while another goroutine rewrites the instance info. info must only be
 // read under the process lock, otherwise the race detector reports it (and a

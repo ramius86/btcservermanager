@@ -59,7 +59,10 @@ type fakeRestoreManager struct {
 	failStarts      int
 	readyAfterPolls int
 	diesAfterPolls  int
-	onPoll          func(polls int, m *fakeRestoreManager)
+	// queryAnsweredAfterPolls simulates a game that answers A2S without a map,
+	// like Arma 3 waiting for an admin to start a mission.
+	queryAnsweredAfterPolls int
+	onPoll                  func(polls int, m *fakeRestoreManager)
 }
 
 func (m *fakeRestoreManager) StartServer(context.Context, any) error {
@@ -95,6 +98,8 @@ func (m *fakeRestoreManager) GetInstanceInfo(int64) *ServerInstanceInfo {
 		m.polls++
 		if m.diesAfterPolls > 0 && m.polls >= m.diesAfterPolls {
 			m.info = nil
+		} else if m.queryAnsweredAfterPolls > 0 && m.polls >= m.queryAnsweredAfterPolls {
+			m.info.QueryAnswered = true
 		} else if m.readyAfterPolls > 0 && m.polls >= m.readyAfterPolls {
 			m.info.Map = "Altis"
 		}
@@ -128,11 +133,13 @@ func (m *fakeRestoreManager) setInfo(info *ServerInstanceInfo) {
 
 func testAutostartConfig() autostartConfig {
 	return autostartConfig{
-		attempts: 3,
-		poll:     time.Millisecond,
-		backoff:  time.Millisecond,
-		stagger:  time.Millisecond,
-		timeout:  func(Type) time.Duration { return 5 * time.Millisecond },
+		attempts:    3,
+		poll:        time.Millisecond,
+		backoff:     time.Millisecond,
+		stagger:     time.Millisecond,
+		stall:       time.Millisecond,
+		timeout:     func(Type) time.Duration { return 5 * time.Millisecond },
+		hardTimeout: func(Type) time.Duration { return 20 * time.Millisecond },
 		sleep: func(ctx context.Context, _ time.Duration) bool {
 			select {
 			case <-ctx.Done():
@@ -170,6 +177,51 @@ func TestRestoreServerSucceedsOnSecondAttempt(t *testing.T) {
 	assert.True(t, ok)
 	assert.True(t, repo.wants())
 	assert.Equal(t, 2, manager.starts)
+}
+
+// Arma 3 answers A2S with an empty map while it waits for an admin to start a
+// mission. That is a running server: the restore must accept the reply, not
+// wait for the map and kill the process.
+func TestRestoreServerAcceptsAQueryAnswerWithoutMap(t *testing.T) {
+	repo := &fakeRestoreRepo{desired: true}
+	manager := &fakeRestoreManager{queryAnsweredAfterPolls: 1}
+	service := NewService(repo, manager, nil, nil)
+
+	failures := make(chan struct{}, 1)
+	service.SetRestoreFailureListener(func(int64, string, Type, int, error) { failures <- struct{}{} })
+
+	ok := service.restoreServer(t.Context(), 1, testAutostartConfig())
+
+	assert.True(t, ok)
+	assert.True(t, repo.wants())
+	assert.Equal(t, 1, manager.starts)
+	assert.Empty(t, failures)
+}
+
+// A large mod set can take longer than the soft timeout. While the process is
+// still writing logs the restore has to keep waiting instead of killing it and
+// reloading everything from zero.
+func TestRestoreServerKeepsASlowBootAliveWhileItWritesLogs(t *testing.T) {
+	repo := &fakeRestoreRepo{desired: true}
+	manager := &fakeRestoreManager{readyAfterPolls: 5}
+	manager.onPoll = func(_ int, m *fakeRestoreManager) {
+		if m.info != nil {
+			now := time.Now()
+			m.info.LastLogAt = &now
+		}
+	}
+
+	cfg := testAutostartConfig()
+	cfg.timeout = func(Type) time.Duration { return time.Millisecond }
+	cfg.hardTimeout = func(Type) time.Duration { return time.Second }
+	cfg.stall = 50 * time.Millisecond
+
+	service := NewService(repo, manager, nil, nil)
+
+	ok := service.restoreServer(t.Context(), 1, cfg)
+
+	assert.True(t, ok)
+	assert.Equal(t, 1, manager.starts)
 }
 
 func TestRestoreServerGivesUpAfterFailedStarts(t *testing.T) {
@@ -252,4 +304,8 @@ func TestAutostartTimeoutFollowsTheGame(t *testing.T) {
 	assert.Equal(t, autostartReforgerTimeout, autostartTimeout(TypeReforger))
 	assert.Equal(t, autostartServerTimeout, autostartTimeout(TypeArma3))
 	assert.Equal(t, autostartServerTimeout, autostartTimeout(TypeDayZ))
+
+	assert.Equal(t, autostartReforgerHardTimeout, autostartHardTimeout(TypeReforger))
+	assert.Equal(t, autostartServerHardTimeout, autostartHardTimeout(TypeArma3))
+	assert.Equal(t, autostartServerHardTimeout, autostartHardTimeout(TypeDayZ))
 }

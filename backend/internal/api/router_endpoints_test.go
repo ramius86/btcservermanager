@@ -52,6 +52,7 @@ func (m *mockServerManager) GetInstanceInfo(id int64) *server.ServerInstanceInfo
 	return m.running[id]
 }
 func (m *mockServerManager) UpdateQueryInfo(id int64, players int, mapName, mission string) {}
+func (m *mockServerManager) UpdateQueryFailure(id int64, err error)                         {}
 func (m *mockServerManager) StartServer(ctx context.Context, srv any) error {
 	var id int64
 	switch v := srv.(type) {

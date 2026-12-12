@@ -135,26 +135,32 @@ func parseA2SInfo(data []byte) (*SourceQueryInfo, error) {
 }
 
 func parseEDF(reader *bytes.Reader, edf byte, info *SourceQueryInfo) {
-	// Port (0x80)
+	// Extra data flags and their order are defined by the A2S protocol:
+	// 0x80 game port, 0x10 SteamID, 0x40 spectator data, 0x20 keywords,
+	// 0x01 game id. Reading them in another order shifts every later string,
+	// which is what made Arma 3 tags come out with SteamID bytes in front.
 	if edf&0x80 != 0 {
 		var port uint16
 		_ = binary.Read(reader, binary.LittleEndian, &port)
 	}
 
-	// SteamID (0x40)
-	if edf&0x40 != 0 {
+	if edf&0x10 != 0 {
 		var steamID uint64
 		_ = binary.Read(reader, binary.LittleEndian, &steamID)
 	}
 
-	// Tags (0x20)
+	if edf&0x40 != 0 {
+		var spectatorPort uint16
+		_ = binary.Read(reader, binary.LittleEndian, &spectatorPort)
+		_ = readString(reader) // spectator server name
+	}
+
 	if edf&0x20 != 0 {
 		info.Tags = readString(reader)
 		info.Mission = extractMissionFromTags(info.Tags)
 	}
 
-	// GameID (0x10)
-	if edf&0x10 != 0 {
+	if edf&0x01 != 0 {
 		var gameID uint64
 		_ = binary.Read(reader, binary.LittleEndian, &gameID)
 	}
